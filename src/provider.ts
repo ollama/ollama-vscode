@@ -33,10 +33,9 @@ import {
   formatContextLength,
   formatContextExceededError,
   isMachineContextTooSmall,
+  machineContextLength,
   minimumMachineContextLength,
-  parseContextExceededError,
-  waitForMachineContextCheckBeforeStreaming,
-  waitForMachineContextLength
+  parseContextExceededError
 } from './contextLength';
 import {
   OllamaDiagnosticsConfigurationTracker,
@@ -70,8 +69,6 @@ interface OllamaLanguageModel extends vscode.LanguageModelChatInformation {
 
 const defaultOllamaURL = 'http://127.0.0.1:11434';
 const recommendationTimeoutMS = 2000;
-const initialContextCheckDelayMS = 25;
-const maxContextCheckDelayMS = 500;
 const machineContextCheckTimeoutMS = 1000;
 const fallbackContextWindow = 32768;
 const defaultMaxOutputTokens = 4096;
@@ -299,7 +296,6 @@ export class OllamaLanguageModelProvider implements vscode.LanguageModelChatProv
     this.diagnosticsConfigurations.recordUsed(model);
     this.output?.appendLine(`Sending chat request to ${model.model} at ${model.url}.`);
     let requestSucceeded = false;
-    let machineContextSource: vscode.CancellationTokenSource | undefined;
     let streamCompleted = false;
     let stream: AbortableAsyncIterator<ChatResponse> | undefined;
 
@@ -328,7 +324,6 @@ export class OllamaLanguageModelProvider implements vscode.LanguageModelChatProv
         ? { ...configuredModelOptions, num_ctx: recoveredNumCtx }
         : configuredModelOptions;
 
-      let chatRequestSettled = false;
       let retryNumCtx: number | undefined;
       const request = {
         model: model.model,
@@ -341,70 +336,37 @@ export class OllamaLanguageModelProvider implements vscode.LanguageModelChatProv
         truncate: model.local ? false : undefined,
         options: requestOptions
       } as ChatRequest & { stream: true };
-      const streamRequest = (async () => {
-        try {
-          return await ollama.chat(request);
-        } catch (error) {
-          const exceeded = parseContextExceededError(error);
-          if (!canRecoverContext || token.isCancellationRequested || !exceeded
-            || exceeded.requestedTokens > totalContextWindow) {
-            throw error;
-          }
-          const target = Math.min(
-            totalContextWindow,
-            Math.ceil((exceeded.requestedTokens + (model.maxOutputTokens ?? defaultMaxOutputTokens)) / 1024) * 1024
-          );
-          if (target <= Math.max(recoveredNumCtx ?? 0, exceeded.availableTokens)) {
-            throw error;
-          }
-          retryNumCtx = target;
-          this.output?.appendLine(
-            `Prompt (${exceeded.requestedTokens} tokens) exceeded Ollama context (${exceeded.availableTokens}). Retrying ${model.model} with num_ctx=${retryNumCtx}...`
-          );
-          // Retry only before receiving a stream, never replay partially emitted tool calls.
-          return ollama.chat({ ...request, options: { ...requestOptions, num_ctx: retryNumCtx } });
+      try {
+        stream = await ollama.chat(request);
+      } catch (error) {
+        const exceeded = parseContextExceededError(error);
+        if (!canRecoverContext || token.isCancellationRequested || !exceeded
+          || exceeded.requestedTokens > totalContextWindow) {
+          throw error;
         }
-      })();
-      void streamRequest.then(
-        () => { chatRequestSettled = true; },
-        () => { chatRequestSettled = true; }
-      );
-      let contextLengthCheck: Promise<void> | undefined;
-      if (model.local) {
-        machineContextSource = new vscode.CancellationTokenSource();
-        const cancelMachineContextCheck = token.onCancellationRequested(() => machineContextSource?.cancel());
-        disposables.push(machineContextSource, cancelMachineContextCheck);
-        if (token.isCancellationRequested) {
-          machineContextSource.cancel();
-        }
-        const contextOllama = new Ollama({
-          host: model.url,
-          headers: model.headers,
-          fetch: createFetch(machineContextSource.token, disposables)
-        });
-        contextLengthCheck = this.checkMachineContextLength(
-          contextOllama,
-          model,
-          () => chatRequestSettled,
-          machineContextSource.token
+        const target = Math.min(
+          totalContextWindow,
+          Math.ceil((exceeded.requestedTokens + (model.maxOutputTokens ?? defaultMaxOutputTokens)) / 1024) * 1024
         );
+        if (target <= Math.max(recoveredNumCtx ?? 0, exceeded.availableTokens)) {
+          throw error;
+        }
+        retryNumCtx = target;
+        this.output?.appendLine(
+          `Prompt (${exceeded.requestedTokens} tokens) exceeded Ollama context (${exceeded.availableTokens}). Retrying ${model.model} with num_ctx=${retryNumCtx}...`
+        );
+        // Retry only before receiving a stream, never replay partially emitted tool calls.
+        stream = await ollama.chat({ ...request, options: { ...requestOptions, num_ctx: retryNumCtx } });
       }
 
-      stream = await streamRequest;
       const streamDisposable = token.onCancellationRequested(() => stream?.abort());
       disposables.push(streamDisposable);
       if (token.isCancellationRequested) {
         throw new vscode.CancellationError();
       }
-      if (contextLengthCheck && machineContextSource) {
-        const contextSource = machineContextSource;
-        // Hold buffered chunks briefly while confirming the loaded model's context.
-        await waitForMachineContextCheckBeforeStreaming(
-          contextLengthCheck,
-          () => waitForContextCheck(machineContextCheckTimeoutMS, contextSource.token).then(() => undefined),
-          () => contextSource.cancel()
-        );
-        contextSource.cancel();
+      if (model.local) {
+        // Once the stream opens, inspect the context allocated for this request.
+        await this.checkMachineContextLength(model, token);
       }
 
       try {
@@ -475,7 +437,6 @@ export class OllamaLanguageModelProvider implements vscode.LanguageModelChatProv
       if (!requestSucceeded) {
         stream?.abort();
       }
-      machineContextSource?.cancel();
       this.outdatedModelWarnings.finishRequest(warningRequest, requestSucceeded);
       disposeAll(disposables);
     }
@@ -522,34 +483,33 @@ export class OllamaLanguageModelProvider implements vscode.LanguageModelChatProv
   }
 
   private async checkMachineContextLength(
-    ollama: Ollama,
     model: OllamaLanguageModel,
-    isChatRequestSettled: () => boolean,
     token: vscode.CancellationToken
   ): Promise<void> {
-    if (!model.local) {
-      return;
-    }
-
+    const source = new vscode.CancellationTokenSource();
+    const disposables = [source, token.onCancellationRequested(() => source.cancel())];
+    const timeout = setTimeout(() => source.cancel(), machineContextCheckTimeoutMS);
     let contextLength: number | undefined;
-    let nextDelayMS = initialContextCheckDelayMS;
     try {
-      contextLength = await waitForMachineContextLength(
-        () => ollama.ps().then(processes => processes.models),
-        model.model,
-        isChatRequestSettled,
-        async () => {
-          const completed = await waitForContextCheck(nextDelayMS, token);
-          nextDelayMS = Math.min(nextDelayMS * 2, maxContextCheckDelayMS);
-          return completed;
-        }
-      );
+      const ollama = new Ollama({
+        host: model.url,
+        headers: model.headers,
+        fetch: createFetch(source.token, disposables)
+      });
+      const { models } = await ollama.ps();
+      if (source.token.isCancellationRequested) {
+        return;
+      }
+      contextLength = machineContextLength(models, model.model);
     } catch (error) {
-      if (token.isCancellationRequested) {
+      if (source.token.isCancellationRequested) {
         return;
       }
       this.output?.appendLine(`Could not check Ollama's allocated context length: ${formatError(error)}`);
       return;
+    } finally {
+      clearTimeout(timeout);
+      disposeAll(disposables);
     }
 
     if (contextLength === undefined) {
@@ -767,34 +727,6 @@ async function showWarningMessageUntilCancelled<T extends string>(
       selected => finish({ kind: 'selection', selected }),
       error => finish({ kind: 'error', error })
     );
-  });
-}
-
-function waitForContextCheck(
-  delayMS: number,
-  token: vscode.CancellationToken
-): Promise<boolean> {
-  if (token.isCancellationRequested) {
-    return Promise.resolve(false);
-  }
-
-  return new Promise(resolve => {
-    let settled = false;
-    let cancellation: vscode.Disposable | undefined;
-    const timer = setTimeout(() => finish(true), delayMS);
-    const finish = (completed: boolean) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      cancellation?.dispose();
-      resolve(completed);
-    };
-    cancellation = token.onCancellationRequested(() => finish(false));
-    if (settled) {
-      cancellation.dispose();
-    }
   });
 }
 
