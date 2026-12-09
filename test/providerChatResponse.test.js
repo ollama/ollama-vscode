@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const Module = require('node:module');
 const test = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
 const { Ollama } = require('ollama');
 
 class LanguageModelTextPart {
@@ -525,14 +526,12 @@ for (const local of [true, false]) {
   });
 }
 
-test('retries the complete request and checks the context loaded by the retry', { timeout: 5000 }, async () => {
+test('retries the complete request and checks the context once after the retry opens', { timeout: 5000 }, async () => {
   const warnings = [];
   const originalWarning = vscode.window.showWarningMessage;
   vscode.window.showWarningMessage = async message => { warnings.push(message); };
   let loadedContext = 4096;
-  let retryStarted = false;
-  let checkedDuringRetry;
-  const retryCheck = new Promise(resolve => { checkedDuringRetry = resolve; });
+  const checkedContexts = [];
   try {
     await withContextServer(async (response, body, attempt) => {
       if (attempt === 1) {
@@ -540,8 +539,7 @@ test('retries the complete request and checks the context loaded by the retry', 
         response.end(JSON.stringify({ error: 'request (70000 tokens) exceeds the available context size (4096 tokens)' }));
         return;
       }
-      retryStarted = true;
-      await retryCheck;
+      await delay(100);
       loadedContext = body.options.num_ctx;
       response.end(JSON.stringify({ message: { content: 'Recovered' }, done: true }) + '\n');
     }, async (url, requests) => {
@@ -559,17 +557,43 @@ test('retries the complete request and checks the context loaded by the retry', 
         assert.deepEqual(requests[1], { ...requests[0], options: { temperature: 0.2, num_ctx: 74752 } });
         assert.deepEqual(options.modelOptions, { temperature: 0.2 });
         assert.equal(progress.reports[0].value, 'Recovered');
+        assert.deepEqual(checkedContexts, [74752]);
         assert.deepEqual(warnings, []);
       } finally {
         provider.dispose();
       }
     }, () => {
-      if (retryStarted) checkedDuringRetry();
+      checkedContexts.push(loadedContext);
       return [{ model: contextModel.model, context_length: loadedContext }];
     });
   } finally {
     vscode.window.showWarningMessage = originalWarning;
   }
+});
+
+test('cancels a stalled context lookup and delivers the ready chat response', { timeout: 5000 }, async () => {
+  let checks = 0;
+  let resolveLookupClosed;
+  const lookupClosed = new Promise(resolve => { resolveLookupClosed = resolve; });
+  await withServer((request, response) => {
+    request.resume();
+    if (request.url === '/api/ps') {
+      checks++;
+      response.on('close', resolveLookupClosed);
+      // Send headers and leave the body incomplete to exercise the full lookup deadline.
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.write('{"models":');
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+    response.end(JSON.stringify({ message: { content: 'Ready' }, done: true }) + '\n');
+  }, async url => {
+    const progress = collectProgress();
+    await runChatResponse(url, progress, {}, { ...contextModel, url });
+    await lookupClosed;
+    assert.equal(checks, 1);
+    assert.equal(progress.reports[0].value, 'Ready');
+  });
 });
 
 test('recovers oversized tool history across retries and provider recreation without trimming it', async () => {

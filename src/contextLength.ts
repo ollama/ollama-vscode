@@ -29,46 +29,6 @@ export function machineContextLength(
   return undefined;
 }
 
-export async function waitForMachineContextLength(
-  listModels: () => Promise<readonly unknown[]>,
-  requestedModel: string,
-  isRequestSettled: () => boolean,
-  waitForNextCheck: () => Promise<boolean>
-): Promise<number | undefined> {
-  while (true) {
-    const settledBeforeCheck = isRequestSettled();
-    const contextLength = machineContextLength(await listModels(), requestedModel);
-    if (settledBeforeCheck) {
-      return contextLength;
-    }
-
-    if (isRequestSettled()) {
-      // Ignore a result from a lookup that began before the request settled.
-      // Check once more now that Ollama has finished loading the model.
-      continue;
-    }
-    if (!await waitForNextCheck()) {
-      return undefined;
-    }
-  }
-}
-
-export async function waitForMachineContextCheckBeforeStreaming(
-  check: Promise<void>,
-  waitForTimeout: () => Promise<void>,
-  cancelCheck: () => void
-): Promise<void> {
-  let checkFinished = false;
-  await Promise.race([
-    check.finally(() => { checkFinished = true; }),
-    waitForTimeout().then(() => {
-      if (!checkFinished) {
-        cancelCheck();
-      }
-    })
-  ]);
-}
-
 export function isMachineContextTooSmall(contextLength: number): boolean {
   return contextLength < minimumMachineContextLength;
 }
